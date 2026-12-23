@@ -385,3 +385,20 @@ test("T4 retry retains the mirror label resolved for the first creation attempt"
   assert.deepEqual(creates.map(request => request.vars.input.labelIds), [["new-mirror-label"], ["new-mirror-label"]]);
   assert.deepEqual([...f.linear.issues.values()][0].labels?.nodes, [{ id: "new-mirror-label" }]);
 });
+
+test("recovery confirms an already created issue after two transient attempts", async () => {
+  const f = setup();
+  f.bb.add();
+  await f.bridge.reconcile("thread-a");
+  const mirror = f.store.mirror("thread-a")!;
+  f.store.run("UPDATE outbox SET attempts=2,last_error='transient',next_attempt_at=0 WHERE op='issue.create'");
+  assert.equal(mirror.phase, "creating");
+  const pending = f.store.one<{ status: string; attempts: number; last_error: string }>("SELECT status,attempts,last_error FROM outbox WHERE op='issue.create'")!;
+  assert.deepEqual({ ...pending }, { status: "pending", attempts: 2, last_error: "transient" });
+  f.linear.issues.set(mirror.issue_id, { id: mirror.issue_id, identifier: "GH-99", url: "", title: "Existing", team: { id: mirror.team_id }, state: { id: "started" }, labels: { nodes: [] }, trashed: null });
+  const r = f.restart();
+  await r.bridge.outbox.drain();
+  assert.equal(r.store.mirror("thread-a")?.phase, "working");
+  assert.equal(r.store.mirror("thread-a")?.identifier, "GH-99");
+  assert.equal(f.linear.count("CreateIssue"), 0);
+});

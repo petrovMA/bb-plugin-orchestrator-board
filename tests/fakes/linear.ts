@@ -54,7 +54,7 @@ export class FakeLinear {
       case "Team": return data({ teams: { nodes: this.teams.filter(candidate => candidate.key === vars.key) } });
       case "Labels": return data({ issueLabels: { nodes: this.labels.filter(label => label.name === vars.name),
         pageInfo: { hasNextPage: false, endCursor: null } } });
-      case "Issue": return data({ issue: issue ?? null });
+      case "Issue": return issue ? data({ issue }) : Response.json({ errors: [{ message: "Entity not found: Issue", path: ["issue"], extensions: { type: "invalid input", code: "INPUT_ERROR", statusCode: 400, userError: true, userPresentableMessage: "Could not find referenced Issue." } }], data: null });
       case "Issues": return data({ issues: { nodes: vars.ids.flatMap((id: string) => {
         const match = this.issues.get(id);
         return match ? [match] : [];
@@ -84,7 +84,7 @@ export class FakeLinear {
         if (this.issues.has(input.id)) return exists();
         const value: Issue = { id: input.id, identifier: "GH-" + (this.issues.size + 1), url: "",
           title: input.title, description: input.description ?? null, state: { id: input.stateId },
-          team: { id: input.teamId }, labels: { nodes: input.labelIds.map((id: string) => ({ id })) }, trashed: false };
+          team: { id: input.teamId }, labels: { nodes: input.labelIds.map((id: string) => ({ id })) }, trashed: null };
         this.issues.set(input.id, value);
         response = data({ issueCreate: { ...success, issue: value } });
         break;

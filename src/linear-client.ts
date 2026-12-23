@@ -84,7 +84,7 @@ export const issueSchema = id.extend({
   description: z.string().nullable().optional(),
   team: id, state: id.extend({ type: z.string().optional() }).optional(),
   labels: z.object({ nodes: z.array(id) }).optional(),
-  archivedAt: z.string().nullable().optional(), trashed: z.boolean().optional(),
+  archivedAt: z.string().nullable().optional(), trashed: z.boolean().nullable().optional(),
 });
 export type Issue = z.infer<typeof issueSchema>;
 const teamSchema = id.extend({ key: z.string(), states: z.object({ nodes: z.array(state) }) });
@@ -94,7 +94,7 @@ const pageInfo = z.object({ hasNextPage: z.boolean(), endCursor: z.string().null
 const labelsPage = z.object({ issueLabels: z.object({ nodes: z.array(labelSchema), pageInfo }) });
 const comment = id.extend({
   body: z.string(), createdAt: z.string(), user: id.nullable(), botActor: z.object({ id: z.string().nullable() }).nullable(), externalUser: id.nullable(),
-  parent: id.extend({ body: z.string() }).nullable(), issue: id.extend({ identifier: z.string(), team: id, trashed: z.boolean().optional() }),
+  parent: id.extend({ body: z.string() }).nullable(), issue: id.extend({ identifier: z.string(), team: id, trashed: z.boolean().nullable().optional() }),
 });
 export type Comment = z.infer<typeof comment>;
 const issueFields = "id identifier url title description team { id } state { id type } labels { nodes { id } } archivedAt trashed";
@@ -142,7 +142,7 @@ export class LinearClient {
     }
     if (response.status >= 500) throw new LinearError("transient");
     if (errors.length || !response.ok) {
-      if (hasCode("ENTITY_NOT_FOUND") || hasCode("NOT_FOUND")) throw new LinearError("not-found");
+      if (hasCode("ENTITY_NOT_FOUND") || hasCode("NOT_FOUND") || errors.some(error => error.extensions?.code === "INPUT_ERROR" && error.message === "Entity not found: Issue")) throw new LinearError("not-found");
       if (errors.some(error => /already exists|duplicate key/i.test(error.message))) throw new LinearError("exists");
       if (hasCode("INTERNAL_SERVER_ERROR")) throw new LinearError("transient");
       throw new LinearError("invalid");
