@@ -1,88 +1,56 @@
-# Linear Bridge
+# Orchestrator Board
 
-Linear Bridge mirrors root BB Orchestrator coordinators to Linear. Issues show the thread, initial brief, branch and lifecycle. The waiting label identifies coordinators that need an owner response. Eligible owner comments on a mirror are queued in its BB thread.
+Orchestrator Board is a BB plugin that shows open coordinator chats across projects. The navigation badge counts chats waiting for the owner and excludes the collapsed group for older chats. The board supports status and project filters, title search, and a card menu for changing the board project or archiving a chat.
 
 ## Installation
 
-> Early version. It has offline test coverage but has not been verified against a live Linear workspace yet. It starts in `dry-run` and writes nothing to Linear until you switch it to `live`.
+The plugin requires BB 0.52.0 or later and an enabled `orchestrator` plugin with a compatible work database. BB Tasks supplies project prefixes and names. The plugin pins `@get-bb/plugin-sdk` 0.6.255.
 
-The plugin requires BB 0.52.0 or later and the [Orchestrator plugin](https://github.com/nick8cyber/bb-addons). The optional [Linear plugin](https://github.com/vburojevic/bb-plugin-linear) adds the issue chip to the BB thread header.
+Install from GitHub.
 
 ```sh
-bb plugin install git:https://github.com/petrovMA/bb-plugin-linear-bridge.git@main
+bb plugin install https://github.com/petrovMA/bb-plugin-orchestrator-board
 ```
 
-Set `defaultTeamKey` to the key of your own Linear team. The default is `GH`.
-
-To work on the plugin, clone the repository and install it from its directory:
+Alternatively, run these commands from a local plugin checkout.
 
 ```sh
 npm ci
-bb plugin build .
+bb plugin build
 bb plugin install .
 ```
 
-Set `apiKey` in the Linear Bridge settings in BB. Use a personal Linear API key with access to the configured team and permission to create and update issues, labels and comments. The key stays in BB secret storage.
+Open **Orchestrator Board** in the BB navigation menu. Run `bb orchestrator-board doctor` to check the sources and snapshot.
 
-## Configuration
+## Board
 
-| Setting | Default | Use |
-|---|---|---|
-| `mode` | `dry-run` | Preview the mirror state. Choose `off` to suspend processing or `live` to enable it. |
-| `defaultTeamKey`, `projectTeams` | `GH`, empty | Map BB projects to Linear teams with `projectId=TEAM,projectId=-`. A dash excludes the project. Set the default team to an empty string to restrict mirroring to explicitly mapped projects. |
-| `ownerUserId`, `assignToOwner` | API key viewer, true | Select the sole author whose comments can enter BB and optionally assign new issues to that owner. |
-| `waitingLabelName`, `mirrorLabelName` | `bb: ждёт меня`, `bb: координатор` | Names used by the saved views. |
-| `archivedStateType` | `completed` | Workflow type used when a thread is archived. Deleted threads use `canceled`. |
-| `threadLinkBaseUrl` | BB app URL | Override the base for thread links. |
-| `pollIntervalSec`, `reconcileIntervalSec`, `waitingDebounceSec` | 45, 120, 60 | Comment polling, reconciliation and idle grace in seconds. |
-| `maxRequestsPerHour` | 600 | Bridge budget within the shared Linear rate limit. |
-| `stripCode` | true | Remove fenced blocks and inline code before masking and truncating. Inline secret field names become plain text so adjacent values can be masked. |
-| `briefMaxChars`, `commentMaxChars` | 1500, 4000 | Bound exported briefs and comments. |
-| `forwardSkipPrefix`, `ackReaction`, `inboundMaxPerWindow` | `//`, true, 5 | Skip private notes, acknowledge accepted messages and rate-limit deliveries per thread over ten minutes. |
-| `bindLinearPlugin` | true | Synchronize the optional Linear chip. |
+- **Waiting for me** includes open questions and requests, followed by idle chats after 30 seconds without active work. An open request takes priority over all other states.
+- **Working** includes running turns and chats with active delegations, helpers, releases, background agents, or workflows. The brief idle grace period also appears here.
+- **Paused** includes failed turns and idle chats whose latest delegation ended in a quota limit, stalled, or failed after the last successful coordinator turn, with no replacement delegation.
 
-Run `bb linear-bridge doctor --json` in dry-run and inspect the configuration and access checks. In the Linear plugin, turn off `threadMovesStatus`, `prTransitions` and `agentWrites` before using the bridge on its issues. Agent writes can appear under the same Linear author as the owner. Then run:
+Use the status switch above the project chips to show all open chats (**Все**), those waiting for you (**Ждут меня**), working (**В работе**), or paused (**На паузе**). A selected status fills the board with that column alone. Status and project filters work together and title search applies on top of both: status counts follow the selected project, and project counts follow the selected status. **Все** includes the **Давно без движения** group, while **Ждут меня** does not count it. The choice is kept in the page address and in the browser. Statuses update automatically while the page is open, and the time of the last check is shown next to **Обновить**.
+
+When source data is unavailable, the board keeps the last known state and marks it as stale. Waiting chats older than `staleDays` without an open request are grouped under **Давно без движения**. The default is three days. Change it in the plugin settings or with `bb plugin config orchestrator-board set staleDays 3`.
+
+Open **Действия чата** to change the chat's board project or archive it. BB can archive related chats together. The board asks for confirmation if it detects active work or cannot verify whether work is active. **Вернуть** (Undo) is available for 10 seconds.
+
+## CLI
 
 ```sh
-bb plugin config linear-bridge set mode live
-bb linear-bridge status --json
+bb orchestrator-board list [--project PREFIX] [--column wait|work|pause] [--json]
+bb orchestrator-board project <thread> <PREFIX|auto>
+bb orchestrator-board doctor
 ```
 
-Automatic mirroring starts from the first live startup. Use `link` to connect an older eligible thread. Dry-run uses an isolated simulation with Linear reads and the same request budget as live mode.
+`list` reads the same snapshot as the board. `project` changes the board assignment, and `auto` restores the automatic choice based on the chat's BB project. `doctor` reports source health and snapshot freshness.
 
-## Commands
+The plugin reads the orchestrator database in read-only mode. An incompatible schema appears in `doctor` and leaves the last known cards marked as stale. Chat data stays inside BB.
 
-| Command | Use |
-|---|---|
-| `bb linear-bridge status` | Show local mirrors, queues, request budget and recent transitions. |
-| `bb linear-bridge doctor` | Check the key, owner, teams, workflow types, labels and plugin integrations. |
-| `bb linear-bridge sync [<thread>] [--refresh-description] [--resume-inbound <thread>]` | Reconcile and poll. The flags rebuild the managed description or end an inbound pause early. |
-| `bb linear-bridge link <thread> <KEY-N> [--take-state] [--force]` | Bind an existing issue. Use `--take-state` to restore status management on the same link, or `--force` to replace the thread's current link. |
-| `bb linear-bridge unlink <thread>` | End the association and remove the waiting label. |
+## License
 
-Add `--json` to any command for machine-readable output. A comment beginning with the configured skip prefix stays in Linear. If a delivery outcome is uncertain, it appears in `status` and the bridge retains its ID without automatically sending it again.
+MIT, see [LICENSE](LICENSE).
 
-## Linear request budget
-
-At the default 45-second interval, a poll that fits in one page uses about 80 comment requests per hour. For a stable batch of up to 50 issues, the poller adds up to about 12 `Issues` requests per hour. It reuses team checks for five minutes and skips the batch read when reconciliation or delivery has already refreshed every member. Periodic reconciliation, pagination, viewer and delivery checks, and outbox operations also consume the shared Linear budget. The bridge's default limit is 600 requests per hour.
-
-When polling pauses for rate limits, saved owner comments can still be delivered to BB using a team check less than five minutes old for the current link and a confirmed owner. An expired or negative check leaves delivery pending until Linear can verify the team.
-
-## Saved views in Linear
-
-Open **Views → New view**, set **Labels includes** to `bb: ждёт меня`, and optionally add **Assignee is me**. Save it as **BB: ждёт меня** and add it to Favorites. For a view of all mirrors, use `bb: координатор` and group by status. Use the configured names if you rename the labels.
-
-## Known limitations
-
-Keep `stripCode=true` to keep code in BB. Plain-text masking is best effort. The following forms may remain visible in Linear.
-
-| Form | Known limitation |
-|---|---|
-| Flag value | A value beginning with a hyphen. |
-| Unquoted value | `]` or another delimiter is part of the value. |
-| YAML | Doubled single quotes `''` within a value and tags such as `!!str`. |
-| TOML | Multiline strings `"""…"""` and `'''…'''`. |
-| Markdown blockquote | Multiline JSON and YAML values with `>` at the start of each line, including an Authorization value on the next line or a YAML block scalar. |
-| `curl --user` | A password with a comma, as in `curl --user app:test,CANARY`. |
-
-[Russian setup guide](README.ru.md)
+- [Русская версия](README.ru.md)
+- [Specification](docs/spec.md)
+- [Architecture decision](docs/adr/0003-orchestrator-board.md)
+- [Acceptance criteria](docs/acceptance.md)

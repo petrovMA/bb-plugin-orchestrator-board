@@ -1,15 +1,51 @@
 {
-  "name": "bb-plugin-linear-bridge",
+  "name": "bb-plugin-orchestrator-board",
   "version": "0.1.0",
   "type": "module",
-  "description": "Deterministic Linear mirrors for BB coordinator threads",
-  "engines": { "bb": ">=0.52.0", "bbPluginSdk": ">=0.6.132" },
-  "bb": { "name": "Linear Bridge", "description": "Mirror BB coordinator threads into Linear issues", "branding": { "icon": "Link" }, "server": "./server.ts", "skills": ["skills"] },
-  "keywords": ["bb-plugin"],
+  "description": "Kanban projection of BB coordinator threads",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/petrovMA/bb-plugin-orchestrator-board.git"
+  },
+  "engines": {
+    "bb": ">=0.52.0",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Orchestrator Board",
+    "description": "Kanban projection of BB coordinator threads",
+    "branding": {
+      "icon": "ListTodo"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": ["skills"]
+  },
+  "keywords": [
+    "bb-plugin"
+  ],
   "scripts": {
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts && vitest run --maxWorkers=1 tests/board-app.test.tsx",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": { "@get-bb/plugin-sdk": "0.6.132", "zod": "^4.3.6" },
-  "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.7.0" }
+  "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.15",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "better-sqlite3": "^13.2.0",
+    "cron-parser": "^5.11.0",
+    "hono": "^4.13.28",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  }
 }

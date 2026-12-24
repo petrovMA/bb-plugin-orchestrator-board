@@ -1,65 +1,83 @@
-import { execFile } from "node:child_process";
 import { z } from "zod";
 
-export type Rpc = (request: { pluginId: string; method: string; input: { threadId: string; issueId?: string | null } }) => Promise<unknown>;
-export type RunCli = (args: string[]) => Promise<unknown>;
-export const runCli: RunCli = args => new Promise((resolve, reject) => {
-  execFile(process.env.BB_CLI || "bb", args, { timeout: 20000, maxBuffer: 4 * 1024 * 1024 }, (err, output) => {
-    if (err) reject(new Error("cli-unavailable"));
-    else {
-      try { resolve(JSON.parse(output)); } catch { reject(new Error("cli-invalid-response")); }
-    }
-  });
+export const roleResponse = z.object({
+  role: z.string(), source: z.string().nullable(), base: z.string().optional(),
 });
+export const workerActive = ["dispatching", "running"];
+export const releaseActive = ["auditing", "publishing"];
+export const stopReason = new Map([
+  ["quota", "Лимит"], ["stalled", "Нет прогресса"], ["failed", "Сбой исполнителя"],
+]);
+export const row = z.object({
+  id: z.number().int(), coordinator_thread_id: z.string().min(1), status: z.string(),
+  created_at: z.number(), updated_at: z.number(),
+});
+export const worker = row.extend({ thread_id: z.string().nullable() });
+export const delegation = worker.extend({
+  finished_at: z.number().nullable(), reissue_of: z.number().int().nullable(),
+});
+export type Work = {
+  active: boolean; agents: number; movementAt: number;
+  startedAt?: number; finishedAt?: number; untimed?: string[];
+  stopped?: { id: number; at: number; reason: string };
+};
+export const noWork: Work = { active: false, agents: 0, movementAt: 0 };
+export type WorkSnapshot = {
+  coordinators: Map<string, Work>; workerThreads: Map<string, string>;
+  activeWorkerThreads?: Set<string>;
+};
 
-export async function bounded<T>(promise: Promise<T>, ms: number) {
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error("timeout")), ms);
-    })]);
-  } finally { clearTimeout(timeout); }
-}
-
-const roles = z.object({ role: z.string(), source: z.string().nullable(), base: z.string().optional() });
-const entries = z.array(z.object({ status: z.string() }));
-const status = z.object({ ok: z.literal(true), delegations: entries, helpers: entries, releases: entries });
-
-export class OrchestratorPort {
-  readonly rpc: Rpc;
-  readonly cli: RunCli;
-  readonly now: () => number;
-  private cache = new Map<string, { expires: number; work: Promise<number | undefined> }>();
-  private slots = [Promise.resolve(), Promise.resolve()];
-  private slot = 0;
-
-  constructor(rpc: Rpc, cli: RunCli, now: () => number) {
-    this.rpc = rpc;
-    this.cli = cli;
-    this.now = now;
-  }
-
-  async threadRole(threadId: string) {
-    try {
-      return roles.parse(await bounded(this.rpc({ pluginId: "orchestrator", method: "threadRole", input: { threadId } }), 5000));
-    } catch { return undefined; }
-  }
-
-  work(threadId?: string) {
-    const key = threadId ?? "";
-    const found = this.cache.get(key);
-    if (found && found.expires > this.now()) return found.work;
-    const slot = this.slot++ % this.slots.length;
-    const work = this.slots[slot].then(async () => {
-      try {
-        const value = status.parse(await this.cli(["orchestrator", "status",
-          ...(threadId ? ["--coordinator", threadId] : []), "--json"]));
-        return [...value.delegations, ...value.helpers].filter(row => ["dispatching", "running"].includes(row.status)).length +
-          value.releases.filter(row => ["auditing", "publishing"].includes(row.status)).length;
-      } catch { return undefined; }
-    });
-    this.slots[slot] = work.then(() => {});
-    this.cache.set(key, { work, expires: this.now() + 10000 });
+export function groupWork(delegations: z.infer<typeof delegation>[], helpers: z.infer<typeof worker>[],
+  releases: z.infer<typeof row>[]): WorkSnapshot {
+  const coordinators = new Map<string, Work>();
+  const workerThreads = new Map<string, string>();
+  const activeWorkerThreads = new Set<string>();
+  const agents = new Map<string, Set<string>>();
+  const latest = new Map<string, z.infer<typeof delegation>>();
+  const reissued = new Set(delegations.map(record => record.reissue_of));
+  const time = (record: z.infer<typeof delegation>) => record.finished_at ?? record.updated_at;
+  function workFor(id: string) {
+    let work = coordinators.get(id);
+    if (!work) coordinators.set(id, work = { ...noWork });
     return work;
   }
+  for (const record of delegations) {
+    const id = record.coordinator_thread_id;
+    const prev = latest.get(id);
+    if (!prev || time(record) > time(prev) || time(record) === time(prev) && record.id > prev.id) latest.set(id, record);
+    const work = workFor(id);
+    work.movementAt = Math.max(work.movementAt, record.created_at, record.finished_at ?? 0);
+    if (!workerActive.includes(record.status) && record.finished_at !== null) {
+      work.finishedAt = Math.max(work.finishedAt ?? 0, record.finished_at);
+    }
+    if (record.thread_id) workerThreads.set(record.thread_id, id);
+  }
+  for (const [id, record] of latest) {
+    const reason = stopReason.get(record.status);
+    if (reason && !reissued.has(record.id)) workFor(id).stopped = { id: record.id, at: time(record), reason };
+  }
+  function start(record: z.infer<typeof row>, untimed?: string) {
+    const work = workFor(record.coordinator_thread_id);
+    work.active = true;
+    work.startedAt = Math.min(work.startedAt ?? Infinity, record.created_at);
+    work.movementAt = Math.max(work.movementAt, record.created_at);
+    if (untimed) (work.untimed ??= []).push(untimed);
+  }
+  for (const [kind, records] of [["delegation", delegations], ["helper", helpers]] as const) {
+    for (const record of records) {
+      if (!workerActive.includes(record.status)) continue;
+      const id = record.coordinator_thread_id;
+      let keys = agents.get(id);
+      if (!keys) agents.set(id, keys = new Set());
+      keys.add(record.thread_id ? `thread:${record.thread_id}` : `${kind}:${record.id}`);
+      if (record.thread_id) {
+        workerThreads.set(record.thread_id, id);
+        activeWorkerThreads.add(record.thread_id);
+      }
+      start(record, kind === "helper" ? `helper:${record.id}` : undefined);
+    }
+  }
+  for (const [id, keys] of agents) Object.assign(workFor(id), { active: true, agents: keys.size });
+  for (const record of releases) start(record, `release:${record.id}`);
+  return { coordinators, workerThreads, activeWorkerThreads };
 }

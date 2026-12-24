@@ -1,112 +1,120 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { bounded } from "./orchestrator-port.ts";
-import type { Interaction, Turn } from "./rules.ts";
+import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { hasCoordinatorRole } from "./eligibility.ts";
+import { roleResponse } from "./orchestrator-port.ts";
 
-export interface Thread {
-  id: string;
-  projectId: string;
-  parentThreadId: string | null;
-  environmentId: string | null;
-  title: string | null;
-  titleFallback: string | null;
-  status: string;
-  archivedAt: number | null;
-  deletedAt: number | null;
-  createdAt: number;
-  updatedAt: number;
-}
-export interface BbPort {
-  get(id: string): Promise<Thread>;
-  list(offset: number, limit: number): Promise<Thread[]>;
-  firstBrief(id: string): Promise<string | null | undefined>;
-  latestTurn(id: string): Promise<Turn | undefined>;
-  interactions(id: string): Promise<Interaction[] | undefined>;
-  output(id: string): Promise<string>;
-  project(id: string): Promise<string>;
-  environment(id: string): Promise<string>;
-  send(id: string, text: string): Promise<"sent" | "queued" | "rejected" | "uncertain">;
+export type Thread = Awaited<ReturnType<PluginBbSdk["threads"]["list"]>>[number];
+const requestText = z.object({
+  questions: z.array(z.object({ prompt: z.string() })).optional(),
+  title: z.string().nullish(), reason: z.string().nullish(),
+});
+export const clip = (value: string) => value.trim().slice(0, 4096).replace(/[\uD800-\uDBFF]$/, "");
+export type Pending = { count: number; at: number; latestAt: number; text: string | null };
+export const noPending: Pending = { count: 0, at: 0, latestAt: 0, text: null };
+export function batches<T>(items: Iterable<T>, size: number) {
+  const list = [...items];
+  return Array.from({ length: Math.ceil(list.length / size) }, (_, index) => list.slice(index * size, (index + 1) * size));
 }
 
-type SdkInteraction = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["interactions"]["get"]>>;
-
-export function interaction({ id, payload }: SdkInteraction): Interaction {
-  const question = "questions" in payload ? payload.questions.map(item => item.prompt).join("\n")
-    : "title" in payload ? payload.title : "";
-  return { id, kind: payload.kind, question };
-}
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-}
-
-const signal = () => AbortSignal.timeout(15000);
-export function sdkPort(sdk: BbPluginApi["sdk"]): BbPort {
-  return {
-    async get(threadId) { return await sdk.threads.get({ threadId, signal: signal() }); },
-    async list(offset, limit) { return await sdk.threads.list({ archived: false, hasParent: false, includeHidden: true, offset, limit, signal: signal() }); },
-    async firstBrief(threadId) {
-      let afterSeq = 0;
-      for (;;) {
-        const page = await sdk.threads.events.list({ threadId, afterSeq: String(afterSeq),
-          order: "asc", limit: "20", types: ["client/turn/requested"], signal: signal() });
-        if (!page.length) return null;
-        for (const row of page) {
-          if (row.type !== "client/turn/requested" || row.seq <= afterSeq) throw new Error("journal-invalid");
-          afterSeq = row.seq;
-          if (row.data.initiator === "user") {
-            return row.data.input.filter(part => part.type === "text").map(part => part.text).join("\n");
-          }
-        }
-        if (page.length < 20) return null;
-      }
-    },
-    async latestTurn(threadId) {
-      const row = (await sdk.threads.events.list({ threadId, order: "desc", limit: "1",
-        types: ["turn/completed"], signal: signal() }))[0];
-      if (row?.type !== "turn/completed") return undefined;
-      return { seq: row.seq, at: row.createdAt, success: row.data.status === "completed" && !row.data.error,
-        error: row.data.error?.message };
-    },
-    async interactions(threadId) {
-      const result: unknown = await sdk.threads.interactions.list({ threadId, signal: signal() });
-      const rows = record(result)?.interactions ?? result;
-      if (!Array.isArray(rows)) return undefined;
-      const pending: Interaction[] = [];
-      for (const input of rows) {
-        const row = record(input);
-        const payload = record(row?.payload) ?? row;
-        const id = row?.id, kind = payload?.kind, status = row?.status ?? payload?.status;
-        if (typeof id !== "string" || !id || typeof kind !== "string" || !kind) return undefined;
-        if (status === "resolved" || status === "interrupted") continue;
-        if (status !== undefined && status !== "pending" && status !== "resolving") return undefined;
-        const question = Array.isArray(payload?.questions)
-          ? payload.questions.map(item => record(item)?.prompt).filter(value => typeof value === "string").join("\n")
-          : [payload?.title, payload?.question].find(value => typeof value === "string");
-        pending.push({ id, kind, question: typeof question === "string" ? question : "" });
-      }
-      return pending.sort((a, b) => a.id.localeCompare(b.id));
-    },
-    async output(threadId) {
-      const value = await sdk.threads.output({ threadId, signal: signal() });
-      return value.output ?? "";
-    },
-    async project(projectId) { return (await sdk.projects.get({ projectId })).name; },
-    async environment(environmentId) {
-      const environment = await sdk.environments.get({ environmentId });
-      const part = (text: string | null) => text && /^[\w./-]+$/.test(text) && !text.startsWith("/") ? text : "";
-      const kind = environment.isWorktree ? "worktree" : environment.isGitRepo ? "checkout" : "окружение";
-      const branch = part(environment.branchName), base = part(environment.baseBranch ?? environment.defaultBranch);
-      return [kind, branch && `ветка \`${branch}\`${base ? ` (база \`${base}\`)` : ""}`].filter(Boolean).join(", ");
-    },
-    async send(threadId, text) {
-      try {
-        const result = await bounded(sdk.threads.send({ threadId, input: [{ type: "text", text, mentions: [] }],
-          mode: "queue-if-active" }), 15000);
-        if (result.ok && (result.delivery === "sent" || result.delivery === "queued")) return result.delivery;
-        return "uncertain";
-      } catch {
-        return "uncertain";
-      }
-    },
-  };
+export class BbPort {
+  private readonly sdk: PluginBbSdk;
+  private readonly signal: AbortSignal;
+  private reading = 0;
+  private queue: (() => void)[] = [];
+  private roleStarts: number[] = [];
+  private readonly now: () => number;
+  constructor(sdk: PluginBbSdk, signal: AbortSignal, now: () => number) {
+    this.sdk = sdk;
+    this.signal = signal;
+    this.now = now;
+  }
+  private async read<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    if (this.reading >= 4) await new Promise<void>(resolve => this.queue.push(resolve));
+    else this.reading++;
+    try {
+      this.signal.throwIfAborted();
+      return await request(AbortSignal.any([this.signal, AbortSignal.timeout(10_000)]));
+    } catch { return undefined; }
+    finally {
+      const next = this.queue.shift();
+      if (next) next(); else this.reading--;
+    }
+  }
+  roots(offset: number) {
+    return this.read(signal => this.sdk.threads.list({ archived: false, hasParent: false, includeHidden: true, offset, limit: 100, signal }));
+  }
+  threads(threadIds: string[]) {
+    return this.read(signal => this.sdk.threads.list({ threadIds, limit: threadIds.length, includeHidden: true, signal }));
+  }
+  async archiveCascade(threadId: string) {
+    const result = await this.read(signal => this.sdk.threads.experimental_listCascade({ threadIds: [threadId], action: "archive", signal }));
+    return result?.threads.find(entry => entry.threadId === threadId)?.cascadeThreadIds;
+  }
+  async archive(threadId: string) {
+    const result = await this.mutate(signal => this.sdk.threads.archive({ threadId, signal }));
+    return result?.ok ? result.archivedThreadIds : undefined;
+  }
+  async unarchive(threadId: string) {
+    return !!(await this.mutate(signal => this.sdk.threads.unarchive({ threadId, signal })))?.ok;
+  }
+  private async mutate<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    try {
+      this.signal.throwIfAborted();
+      return await request(this.signal);
+    } catch { return undefined; }
+  }
+  metadata(threadIds: string[]) {
+    return this.read(async signal => (await this.sdk.threads.experimental_listPluginMetadata({
+      pluginId: "orchestrator", threadIds, signal,
+    })).threads.filter(entry => entry.metadata.role === "orchestrator").map(entry => entry.threadId));
+  }
+  dependency() {
+    return this.read(async signal => {
+      const { plugins } = await this.sdk.plugins.list({ signal });
+      const entry = plugins.find(plugin => plugin.id === "orchestrator");
+      return !entry ? "missing" : !entry.enabled ? "disabled" : entry.status === "running" ? "ok" : entry.status;
+    });
+  }
+  role(threadId: string) {
+    return this.read(async signal => {
+      const now = this.now();
+      this.roleStarts = this.roleStarts.filter(start => start > now - 60_000);
+      if (this.roleStarts.length >= 100) return "budget" as const;
+      this.roleStarts.push(now);
+      const role = roleResponse.parse(await this.sdk.plugins.callRpc({
+        pluginId: "orchestrator", method: "threadRole", input: { threadId }, outputSchema: roleResponse, signal,
+      }));
+      return hasCoordinatorRole(role);
+    });
+  }
+  interactions(threadId: string) {
+    return this.read(async signal => {
+      const pending = (await this.sdk.threads.interactions.list({ threadId, signal }))
+        .filter(item => item.status === "pending")
+        .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+      const first = pending[0];
+      if (!first) return noPending;
+      const payload = requestText.safeParse(first.payload).data;
+      const text = payload?.questions?.map(question => question.prompt).join("\n") ||
+        payload?.title || payload?.reason || "Откройте чат, чтобы ответить";
+      return { count: pending.length, at: first.createdAt, latestAt: pending.at(-1)!.createdAt, text: clip(text) };
+    });
+  }
+  completions(threadId: string, beforeSeq?: number) {
+    return this.read(signal => this.sdk.threads.events.list({
+      threadId, beforeSeq, limit: 50, types: ["turn/completed"], order: "desc", signal,
+    }));
+  }
+  output(threadId: string) {
+    return this.read(async signal => {
+      const { output } = await this.sdk.threads.output({ threadId, signal });
+      return output ? clip(output) : null;
+    });
+  }
+  projectName(projectId: string) {
+    return this.read(async signal => (await this.sdk.projects.get({ projectId, signal })).name);
+  }
+  version() {
+    return this.read(async signal => (await this.sdk.system.version({ signal })).currentVersion);
+  }
 }
