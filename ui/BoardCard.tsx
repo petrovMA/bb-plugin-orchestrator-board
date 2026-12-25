@@ -2,8 +2,10 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Card } from "../src/board-contract.ts";
+import { canResolve, isResolved } from "../src/rules.ts";
 
 const hour = 3_600_000;
+const dateTime = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 function age(since: number, now: number) {
   const hours = (now - since) / hour;
@@ -11,8 +13,9 @@ function age(since: number, now: number) {
   return hours < 24 ? `${Math.round(hours)} ч` : `${Math.round(hours / 24)} дн`;
 }
 
-export function BoardCard({ card, now, actions, actionStatus, stale }: {
+export function BoardCard({ card, now, actions, actionStatus, stale, resolutionBusy, onResolve }: {
   card: Card; now: number; actions: ReactNode; actionStatus?: string; stale: boolean;
+  resolutionBusy: boolean; onResolve: (resolved: boolean) => void;
 }) {
   const navigate = useBbNavigate();
   const id = useId();
@@ -30,6 +33,8 @@ export function BoardCard({ card, now, actions, actionStatus, stale }: {
   }, [card.column, card.preview, expanded]);
   const description = [`${id}-age`, `${id}-agents`, card.column === "pause" && card.reason && `${id}-reason`]
     .filter(Boolean).join(" ");
+  const resolvedAt = isResolved(card) ? card.resolution?.at : undefined;
+  const resolveLabel = resolvedAt === undefined ? "Разобрано" : "Вернуть в ожидание";
   return (
     <article className="ob-card" aria-labelledby={id} data-ob-thread={card.threadId}>
       <a className="ob-card-link" href={navigate.experimental_threadHref(card.threadId)} aria-labelledby={id} aria-describedby={description}>
@@ -70,6 +75,15 @@ export function BoardCard({ card, now, actions, actionStatus, stale }: {
             : card.previewStatus === "unavailable" ? "Последний ответ недоступен"
             : card.previewStatus === "empty" ? "Последнего ответа пока нет" : "Загружаем ответ…"}</div>}
           {card.pendingCount > 1 && <div className="ob-muted">Ещё запросов: {card.pendingCount - 1}</div>}
+          {canResolve(card) && <div className="ob-resolution">
+            {resolvedAt !== undefined && <span className="ob-muted">Разобрано ·{" "}
+              <time dateTime={new Date(resolvedAt).toISOString()}>{dateTime.format(resolvedAt)}</time>
+            </span>}
+            <button type="button" className="ob-button" data-ob-resolve aria-disabled={resolutionBusy}
+              aria-label={`${resolveLabel} · ${card.title}`} onClick={() => { if (!resolutionBusy) onResolve(resolvedAt === undefined); }}>
+              {resolveLabel}
+            </button>
+          </div>}
         </div>
       )}
     </article>

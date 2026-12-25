@@ -36,7 +36,8 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register(cli(board));
   bb.rpc.register(rpcContract, { snapshot: () => board.snapshot, badge: () => board.badge,
     refresh: async () => ({ revision: (await board.refresh()).revision }),
-    project: input => board.project(input), archive: input => board.archive(input), undoArchive: input => board.undoArchive(input) });
+    project: input => board.project(input), archive: input => board.archive(input), undoArchive: input => board.undoArchive(input),
+    resolve: input => board.resolve(input) });
   bb.rpc.experimental_whileWatched("snapshot", async (_, signal) => {
     if (signal.aborted) return;
     const leave = board.watch();
@@ -58,7 +59,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("experimental_thread.parentChanged", ({ thread }) => event(thread, {
     invalidatesRole: true,
   }));
-  bb.events.on("interaction.pending", ({ thread }) => event(thread));
+  bb.events.on("interaction.pending", ({ thread, interaction }) => event(thread, { movementAt: interaction.createdAt }));
   bb.events.on("experimental_thread.events", ({ thread }) => event(thread, { journal: true }));
   bb.background.service("orchestrator-board", {
     async start(signal) {

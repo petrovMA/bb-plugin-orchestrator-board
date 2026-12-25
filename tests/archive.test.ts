@@ -87,6 +87,39 @@ test("fresh archive inspection requires confirmation for active work and asks ag
   assert.equal(fixture.calls("threads.unarchive").length, 0);
 });
 
+test("archive and undo preserve the board resolution after reconciliation and restart", async context => {
+  const fixture = archiveFixture();
+  context.after(fixture.dispose);
+  const { board, root, sdk } = fixture;
+  fixture.workers.set(root.id, { active: true, agents: 1, movementAt: fixture.now(), untimed: ["helper:1"] });
+  await fixture.refresh();
+  fixture.workers.delete(root.id);
+  const finished = (await fixture.refresh()).cards[0].lastMovementAt;
+  fixture.control.time += 30_000;
+  const waiting = (await fixture.refresh()).cards[0];
+  assert.equal(waiting.lastMovementAt, finished);
+  assert.ok(finished > root.statusChangedAt);
+  const marked = await board.resolve({ threadId: root.id, lastMovementAt: finished, resolved: true });
+  assert.equal(marked.ok, true);
+  const archived = await board.archive({ threadId: root.id });
+  assert.equal(archived.status, "archived");
+  assert.equal(board.snapshot.waitResolvedCount, 0);
+  sdk.stub("threads.unarchive", ({ threadId }: { threadId: string }) => {
+    fixture.threads.set(threadId, { ...fixture.threads.get(threadId)!, archivedAt: null });
+    return { ok: true, progress: "complete" };
+  });
+  await board.undoArchive({ threadId: root.id, undo: archived.undo });
+  assert.equal(board.snapshot.waitResolvedCount, 1);
+  assert.equal((await fixture.refresh()).waitResolvedCount, 1);
+  const second = await board.archive({ threadId: root.id });
+  assert.equal(second.status, "archived");
+  fixture.restart();
+  fixture.threads.set(root.id, { ...root, archivedAt: null });
+  const restored = await fixture.refresh();
+  assert.deepEqual(restored.cards[0].resolution, marked.resolution);
+  assert.equal(restored.cards[0].lastMovementAt, finished);
+});
+
 test("root agent and unreadable cascade each require server confirmation", async context => {
   const fixture = archiveFixture();
   context.after(fixture.dispose);

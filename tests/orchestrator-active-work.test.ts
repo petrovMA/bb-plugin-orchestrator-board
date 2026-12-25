@@ -96,12 +96,21 @@ test("late SQL updates to terminal records do not move a waiting card", async co
   fixture.control.time += 30_000;
   const waiting = await reconcile();
   assert.equal(waiting.column, "wait");
+  assert.equal((await fixture.board.resolve({ threadId: dto.id, lastMovementAt: finish, resolved: true })).ok, true);
   db.exec(`UPDATE delegations SET updated_at=${fixture.now()};
     UPDATE helpers SET updated_at=${fixture.now()}; UPDATE releases SET updated_at=${fixture.now()}`);
   const after = await reconcile();
   assert.equal(after.column, "wait");
   assert.equal(after.columnSince, waiting.columnSince);
   assert.equal(after.lastMovementAt, finish);
+  assert.equal(fixture.board.snapshot.waitResolvedCount, 1);
+  fixture.control.time += 60_000;
+  db.exec(`INSERT INTO helpers VALUES (2,'thr_movement','done',${fixture.now()},${fixture.now()},NULL)`);
+  const afterShortHelper = await reconcile();
+  assert.equal(afterShortHelper.column, "wait");
+  assert.equal(afterShortHelper.columnSince, waiting.columnSince);
+  assert.equal(afterShortHelper.lastMovementAt, fixture.now());
+  assert.equal(fixture.board.snapshot.waitResolvedCount, 0);
 });
 
 test("WAL reader sees committed work while a separate connection writes", context => {

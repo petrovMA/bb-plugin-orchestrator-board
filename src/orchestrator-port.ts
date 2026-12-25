@@ -13,12 +13,13 @@ export const row = z.object({
   created_at: z.number(), updated_at: z.number(),
 });
 export const worker = row.extend({ thread_id: z.string().nullable() });
+export const untimedStart = row.pick({ coordinator_thread_id: true, created_at: true });
 export const delegation = worker.extend({
   finished_at: z.number().nullable(), reissue_of: z.number().int().nullable(),
 });
 export type Work = {
   active: boolean; agents: number; movementAt: number;
-  startedAt?: number; finishedAt?: number; untimed?: string[];
+  startedAt?: number; finishedAt?: number; untimed?: string[]; latestUntimedStartAt?: number;
   stopped?: { id: number; at: number; reason: string };
 };
 export const noWork: Work = { active: false, agents: 0, movementAt: 0 };
@@ -28,7 +29,7 @@ export type WorkSnapshot = {
 };
 
 export function groupWork(delegations: z.infer<typeof delegation>[], helpers: z.infer<typeof worker>[],
-  releases: z.infer<typeof row>[]): WorkSnapshot {
+  releases: z.infer<typeof row>[], untimedStarts: z.infer<typeof untimedStart>[]): WorkSnapshot {
   const coordinators = new Map<string, Work>();
   const workerThreads = new Map<string, string>();
   const activeWorkerThreads = new Set<string>();
@@ -79,5 +80,8 @@ export function groupWork(delegations: z.infer<typeof delegation>[], helpers: z.
   }
   for (const [id, keys] of agents) Object.assign(workFor(id), { active: true, agents: keys.size });
   for (const record of releases) start(record, `release:${record.id}`);
+  for (const { coordinator_thread_id, created_at } of untimedStarts) {
+    workFor(coordinator_thread_id).latestUntimedStartAt = created_at;
+  }
   return { coordinators, workerThreads, activeWorkerThreads };
 }

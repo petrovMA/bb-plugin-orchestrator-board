@@ -26,18 +26,28 @@ export function previewColumn(facts: {
   return { column: grace ? "work" : "wait", columnSince: idleSince, reason: null, grace };
 }
 
+export function canResolve(card: Card) {
+  return card.column === "wait" && card.pendingCount === 0;
+}
+
+export function isResolved(card: Card) {
+  return canResolve(card) && card.resolution !== undefined && card.lastMovementAt <= card.resolution.seen;
+}
+
 export function isCollapsed(card: Card, now: number, days: number) {
-  return card.column === "wait" && card.pendingCount === 0 && now - card.lastMovementAt > days * day;
+  return canResolve(card) && !isResolved(card) && now - card.lastMovementAt > days * day;
 }
 
 export function present(snapshot: Snapshot, now: number, staleDays: number,
-  filter: { project?: string; column?: string } = {}): Snapshot {
+  filter: { project?: string; column?: string } = {}) {
   const cards = snapshot.cards.filter(card => (!filter.project || card.project.key.toUpperCase() === filter.project.toUpperCase()) &&
     (!filter.column || card.column === filter.column));
   cards.sort((left, right) => left.column.localeCompare(right.column) || (left.column === "wait"
     ? Number(right.pendingCount > 0) - Number(left.pendingCount > 0) || right.lastMovementAt - left.lastMovementAt
     : right.columnSince - left.columnSince) || left.threadId.localeCompare(right.threadId));
   const waiting = cards.filter(card => card.column === "wait");
+  const waitResolvedCount = waiting.filter(isResolved).length;
   const waitCollapsedCount = waiting.filter(card => isCollapsed(card, now, staleDays)).length;
-  return { ...snapshot, cards, staleDays, waitCollapsedCount, waitVisibleCount: waiting.length - waitCollapsedCount };
+  return { ...snapshot, cards, staleDays, waitResolvedCount, waitCollapsedCount,
+    waitVisibleCount: waiting.length - waitCollapsedCount - waitResolvedCount };
 }

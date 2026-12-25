@@ -3,14 +3,14 @@ import { z } from "zod";
 import { ArchiveActions } from "./archive-actions.ts";
 import { batches, noPending } from "./bb-port.ts";
 import type { BbPort, Thread } from "./bb-port.ts";
-import { snapshot, sources } from "./board-contract.ts";
-import type { ArchiveInput, Card, ProjectInput, ProjectResult, Snapshot, Sources, UndoInput } from "./board-contract.ts";
+import { resolution, snapshot, sources } from "./board-contract.ts";
+import type { ArchiveInput, Card, ProjectInput, ProjectResult, ResolveInput, ResolveResult, Snapshot, Sources, UndoInput } from "./board-contract.ts";
 import { isOpenRoot } from "./eligibility.ts";
 import { noWork } from "./orchestrator-port.ts";
 import type { Work } from "./orchestrator-port.ts";
 import { previewText } from "./preview-text.ts";
 import type { orchestratorWorkReader } from "./orchestrator-active-work.ts";
-import { day, idleGrace, isCollapsed, present, previewColumn } from "./rules.ts";
+import { canResolve, day, idleGrace, isCollapsed, isResolved, present, previewColumn } from "./rules.ts";
 import { staleDays } from "./settings.ts";
 import type { BoardStore } from "./store.ts";
 import { TrackerProjects } from "./tracker-projects.ts";
@@ -31,6 +31,7 @@ const transition = z.object({
   untimed: z.array(z.string()).optional(),
   closedAt: z.number().optional(), finishedAt: z.number().optional(),
   projectedStatus: z.string().optional(), projectedStatusAt: z.number().optional(),
+  observedStatus: z.string().optional(),
 });
 const saved = z.object({
   version: z.literal(1), snapshot, roles: z.array(z.tuple([z.string(), roleCache.extend({ coordinator: z.boolean() })])),
@@ -43,8 +44,11 @@ const freshness = z.object({ at: z.number(), revision: z.number() });
 const issueKeys = ["threads", "metadata", "roles", "facts", "projectNames"] as const;
 type IssueKey = typeof issueKeys[number];
 type NameCache = { name: string; at: number };
+type Verification = { threadId: string; confirmed: boolean };
+const resolutionKey = (id: string) => `resolved:${id}`;
 export type Signal = {
   lifecycle?: boolean; invalidatesRole?: boolean; journal?: boolean; child?: boolean;
+  movementAt?: number;
   assistant?: { at: number; text: string | null };
 };
 type Options = {
@@ -59,7 +63,7 @@ function initial(days: number): Snapshot {
   const statuses = Object.fromEntries(Object.keys(sources.shape).map(key => [key, { status: "unread", lastSuccessAt: null }]));
   return {
     revision: 0, updatedAt: null, lastCompleteAt: null, complete: false, stale: true, sources: sources.parse(statuses),
-    unclassifiedCount: 0, cards: [], projects: [], staleDays: days, waitVisibleCount: 0, waitCollapsedCount: 0,
+    unclassifiedCount: 0, cards: [], projects: [], staleDays: days, waitVisibleCount: 0, waitCollapsedCount: 0, waitResolvedCount: 0,
   };
 }
 
@@ -150,7 +154,7 @@ export class BoardService {
     const { cards, stale, updatedAt } = this.current;
     const now = this.options.now();
     const count = updatedAt === null ? null : cards.filter(card =>
-      card.column === "wait" && !isCollapsed(card, now, this.days)).length;
+      card.column === "wait" && !isResolved(card) && !isCollapsed(card, now, this.days)).length;
     return { count, stale };
   }
   get hasViewers() { return this.viewers > 0; }
@@ -177,7 +181,8 @@ export class BoardService {
     }
     const previous = this.signals.get(threadId);
     const at = this.options.now() + (signal.journal && this.hasViewers ? journalDebounce : debounce);
-    this.signals.set(threadId, { at: Math.min(at, previous?.at ?? Infinity), signal: { ...previous?.signal, ...signal } });
+    const movementAt = Math.max(signal.movementAt ?? 0, previous?.signal.movementAt ?? 0);
+    this.signals.set(threadId, { at: Math.min(at, previous?.at ?? Infinity), signal: { ...previous?.signal, ...signal, movementAt } });
     this.schedule();
   }
   list() {
@@ -232,7 +237,14 @@ export class BoardService {
   }
   private commit(next: Snapshot, extra?: () => void) {
     if (this.stopped) return this.snapshot;
-    const committed = present(next, this.options.now(), this.days);
+    const invalidated: string[] = [];
+    const cards = next.cards.map(card => {
+      if (!card.resolution || isResolved(card)) return card;
+      invalidated.push(card.threadId);
+      const { resolution, ...fields } = card;
+      return fields;
+    });
+    const committed = present({ ...next, cards }, this.options.now(), this.days);
     const content = ({ sources, updatedAt, lastCompleteAt, ...rest }: Snapshot) => ({
       ...rest, statuses: Object.values(sources).map(source => source.status),
     });
@@ -242,7 +254,8 @@ export class BoardService {
       committed.revision++;
       if (committed.updatedAt !== null) committed.updatedAt = this.options.now();
     }
-    if (changed || fullSuccess || extra) this.options.store.atomic(() => {
+    if (changed || fullSuccess || extra || invalidated.length) this.options.store.atomic(() => {
+      for (const id of invalidated) this.options.store.set(resolutionKey(id), null);
       extra?.();
       if (fullSuccess) this.options.store.set("freshness", { at: committed.lastCompleteAt, revision: committed.revision });
       if (changed) this.options.store.set("state", { version: 1, snapshot: committed, roles: [...this.roles],
@@ -278,28 +291,30 @@ export class BoardService {
     const delay = backoff(previous?.delay ?? 0);
     this.retries.set(id, { at: this.options.now() + delay, delay, forceRole });
   }
-  private async run(full: boolean): Promise<Snapshot> {
+  private async run(full: boolean, verify?: Verification): Promise<Snapshot> {
     const changed = this.changedDuringReconcile = new Set<string>();
-    try { return await this.reconcile(full, changed); }
+    try { return await this.reconcile(full, changed, verify); }
     finally { this.changedDuringReconcile = undefined; }
   }
-  private async reconcile(full: boolean, changed: Set<string>): Promise<Snapshot> {
+  private async reconcile(full: boolean, changed: Set<string>, verify?: Verification): Promise<Snapshot> {
     if (this.stopped) return this.snapshot;
     const unchanged = (id: string) => !changed.has(id);
     const { bb, tracker, now, store } = this.options;
     const startedAt = now();
     const events = new Map<string, Signal>();
     if (!full) for (const [id, event] of this.signals) {
-      if (event.at > startedAt) continue;
+      if (verify ? id !== verify.threadId : event.at > startedAt) continue;
       events.set(id, event.signal);
       this.signals.delete(id);
     }
     const due = new Set<string>();
+    if (verify) due.add(verify.threadId);
     for (const [id, at] of this.deadlines) if (at <= startedAt) {
+      if (verify && id !== verify.threadId) continue;
       this.deadlines.delete(id);
       due.add(id);
     }
-    for (const [id, retry] of this.retries) if (retry.at <= startedAt) due.add(id);
+    for (const [id, retry] of this.retries) if (retry.at <= startedAt && (!verify || id === verify.threadId)) due.add(id);
     if (!full && !events.size && !due.size) return this.snapshot;
     if (full) {
       this.fullAt = startedAt + (this.hasViewers ? watchedSweep : sweep);
@@ -372,7 +387,8 @@ export class BoardService {
     }
 
     const marked = new Map<string, boolean>();
-    const metadataIds = full ? found.keys() : [...found.keys()].filter(id => events.has(id) || this.retries.has(id) || !this.roles.has(id));
+    const metadataIds = full ? found.keys() : [...found.keys()].filter(id =>
+      id === verify?.threadId || events.has(id) || this.retries.has(id) || !this.roles.has(id));
     let metadataFailed = false;
     for (const batch of batches(metadataIds, 200)) {
       const result = await bb.metadata(batch);
@@ -445,16 +461,21 @@ export class BoardService {
         const previous = cards.get(id);
         const thread = found.get(id)!;
         const overridePrefix = store.get(`override:${id}`, z.string());
+        const mark = previous ? previous.resolution : store.get(resolutionKey(id), resolution);
         const choice = await this.chooseProject(thread.projectId, overridePrefix);
         if (!unchanged(id)) return;
         const { projection, retry } = await this.projectCard(thread, previous,
-          work.work && (work.work.coordinators.get(id) ?? noWork), startedAt, () => unchanged(id));
+          work.work && (work.work.coordinators.get(id) ?? noWork), startedAt, () => unchanged(id),
+          mark?.seen);
         if (!unchanged(id)) return;
         this.mark(id, "projectNames", choice.nameUnavailable);
         this.mark(id, "facts", !projection || projection.stale);
+        if (verify?.threadId === id) {
+          verify.confirmed = !!projection && !retry && !failed.has(id) && !this.issues.get(id)?.has("roles");
+        }
         if (choice.nameUnavailable || retry && (orchestrator === "ok" || orchestrator === "unavailable")) failed.add(id);
         if (projection) cards.set(id, { ...projection, project: choice.project, overrideUnavailable: choice.overrideUnavailable,
-          ...(overridePrefix && { overridePrefix }) });
+          ...(mark && { resolution: mark }), ...(overridePrefix && { overridePrefix }) });
       }));
       if (this.stopped) return this.snapshot;
     }
@@ -466,8 +487,9 @@ export class BoardService {
     for (const [id, card] of cards) {
       const issues = this.issues.get(id);
       const stale = !!issues || tracker.status !== "ok" || work.status !== "ok";
-      if (card.stale !== stale || issues?.has("threads") && card.activeAgentCount !== null) {
-        cards.set(id, { ...card, stale, activeAgentCount: issues?.has("threads") ? null : card.activeAgentCount });
+      const lastMovementAt = Math.max(card.lastMovementAt, events.get(id)?.movementAt ?? 0);
+      if (card.stale !== stale || lastMovementAt !== card.lastMovementAt || issues?.has("threads") && card.activeAgentCount !== null) {
+        cards.set(id, { ...card, stale, lastMovementAt, activeAgentCount: issues?.has("threads") ? null : card.activeAgentCount });
       }
     }
     // Keep confirmed mutations when committing facts collected by an older sweep.
@@ -491,7 +513,7 @@ export class BoardService {
     const healthy = Object.entries(sourceState).every(([key, entry]) =>
       entry.status === "ok" || key === "work" && knownEmpty) && unknown === 0;
     if (full) this.fullFailed = this.fullIssues.size > 0;
-    const complete = healthy && !this.fullFailed;
+    const complete = (full || this.scanned) && healthy && !this.fullFailed;
     const projects = new Map([...this.current.projects.filter(project => !project.prefix), ...tracker.all()]
       .map(project => [project.key, project]));
     for (const card of cards.values()) projects.set(card.project.key, card.project);
@@ -550,7 +572,8 @@ export class BoardService {
     }
     return { ...tracker.pick(projectId, name?.name, override), nameUnavailable };
   }
-  private async projectCard(thread: Thread, previous: Card | undefined, work: Work | undefined, startedAt: number, current: () => boolean) {
+  private async projectCard(thread: Thread, previous: Card | undefined, work: Work | undefined, startedAt: number,
+    current: () => boolean, seen = 0) {
     const { bb, now } = this.options;
     const pending = thread.hasPendingInteraction === false ? noPending : thread.hasPendingInteraction === true
       ? await bb.interactions(thread.id) : undefined;
@@ -571,13 +594,21 @@ export class BoardService {
     }
     const closedAt = prev?.pending && pending?.count === 0 ? time : prev?.closedAt;
     if (closedAt !== undefined) idleSince = Math.max(idleSince, closedAt);
-    const movement = Math.max(idleSince, pending?.latestAt ?? 0, previous?.lastMovementAt ?? 0);
+    const priorMovement = previous?.lastMovementAt ?? seen;
+    const observedStatus = prev?.observedStatus ?? (prev?.projectedStatusAt === prev?.statusAt ? prev?.projectedStatus : undefined);
+    const newActivity = active === true && prev?.active === false ||
+      !!previous && !!pending && pending.count > previous.pendingCount ||
+      observedStatus !== undefined && observedStatus !== thread.status ||
+      untimedFinished;
+    // Some observed transitions have no timestamp or tie with the last one.
+    const movement = Math.max(idleSince, pending?.latestAt ?? 0,
+      work?.latestUntimedStartAt ?? 0, priorMovement + (newActivity ? 1 : 0));
     const pause = thread.status === "idle" && pending?.count === 0 && active === false && work?.stopped
       ? await this.history.shouldPause(bb, thread, work.stopped.at) : false;
     if (!current()) return { retry: false };
     const decision = previewColumn({ now: startedAt, status: thread.status, statusAt, pending, work, bbActive, pause, idleSince });
     this.transitions.set(thread.id, {
-      idleSince, statusAt, active: active ?? prev?.active ?? null, pending: pending ? pending.count > 0 : prev?.pending ?? null,
+      idleSince, statusAt, observedStatus: thread.status, active: active ?? prev?.active ?? null, pending: pending ? pending.count > 0 : prev?.pending ?? null,
       untimed: work ? work.untimed ?? [] : prev?.untimed, finishedAt: work ? work.finishedAt ?? 0 : prev?.finishedAt,
       closedAt: decision ? undefined : closedAt,
       projectedStatus: decision ? thread.status : prev?.projectedStatus,
@@ -643,6 +674,31 @@ export class BoardService {
   }
   undoArchive(input: UndoInput) {
     return this.archiveActions.undo(input);
+  }
+  resolve(input: ResolveInput): Promise<ResolveResult> {
+    return this.exclusive(async () => {
+      const { threadId, lastMovementAt, resolved } = input;
+      const eligible = (card: Card | undefined): card is Card =>
+        !!card && canResolve(card) && card.lastMovementAt === lastMovementAt;
+      const find = () => this.current.cards.find(card => card.threadId === threadId);
+      if (this.stopped) return { ok: false, code: "stopped" };
+      if (!eligible(find())) return { ok: false, code: "chat-changed" };
+      const verify = { threadId, confirmed: false };
+      try { await this.run(false, verify); }
+      finally { this.schedule(); }
+      if (this.stopped) return { ok: false, code: "stopped" };
+      const card = find();
+      if (!eligible(card) || (this.signals.get(threadId)?.signal.movementAt ?? 0) > lastMovementAt) {
+        return { ok: false, code: "chat-changed" };
+      }
+      if (resolved && !verify.confirmed) return { ok: false, code: "unavailable" };
+      const mark = resolved ? card.resolution ?? { seen: lastMovementAt, at: this.options.now() } : null;
+      const { resolution, ...fields } = card;
+      const { revision } = this.commit({ ...this.current, cards: this.current.cards.map(entry =>
+        entry === card ? { ...fields, ...(mark && { resolution: mark }) } : entry) },
+        () => this.options.store.set(resolutionKey(threadId), mark));
+      return { ok: true, revision, resolution: mark };
+    });
   }
   project(input: ProjectInput): Promise<ProjectResult> {
     return this.exclusive(async () => {

@@ -29,7 +29,8 @@ function snapshot(cards: Card[] = []): Snapshot {
   return {
     revision: 1, updatedAt: now, lastCompleteAt: now, complete: true, stale: false,
     sources: sources.parse(Object.fromEntries(Object.keys(sources.shape).map(key => [key, { status: "ok", lastSuccessAt: now }]))),
-    unclassifiedCount: 0, cards, projects: [DEMO, LAB, plain], staleDays: 3, waitVisibleCount: 0, waitCollapsedCount: 0,
+    unclassifiedCount: 0, cards, projects: [DEMO, LAB, plain], staleDays: 3,
+    waitVisibleCount: 0, waitCollapsedCount: 0, waitResolvedCount: 0,
   };
 }
 
@@ -703,4 +704,98 @@ test.each([
   const slot = show(() => snapshot(Array.from({ length: count }, (_, index) => card(`n${index}`, `Чат ${index}`))));
   await slot.findByRole("link", { name: "Чат 0" });
   expect(group(slot, "Статус").getByRole("button", { name: `Ждут меня, ${text}` })).toBeTruthy();
+});
+
+test("only waiting cards without requests offer the resolution action, including old ones", async () => {
+  const user = userEvent.setup();
+  const slot = show(sample);
+  await slot.findByRole("link", { name: "Новая задача" });
+  expect(slot.getAllByRole("button", { name: /^Разобрано · / }).map(button => button.getAttribute("aria-label")))
+    .toEqual(["Разобрано · Новая задача"]);
+  await user.click(slot.getByRole("button", { name: "Давно без движения: 1" }));
+  expect(slot.getAllByRole("button", { name: /^Разобрано · / }).map(button => button.getAttribute("aria-label")))
+    .toEqual(["Разобрано · Новая задача", "Разобрано · Пример старого чата"]);
+});
+
+test("mark moves the card before RPC replies, focuses the next card and accepts a return", async () => {
+  const user = userEvent.setup();
+  const first = card("review", "Просмотренный чат");
+  const second = card("next", "Следующий чат");
+  let data = snapshot([first, second]);
+  let finish!: () => void;
+  const resolve = vi.fn((raw: unknown) => {
+    const { resolved } = raw as { resolved: boolean };
+    const resolution = resolved ? { seen: first.lastMovementAt, at: Date.now() } : null;
+    return new Promise(complete => { finish = () => {
+      data = { ...data, revision: data.revision + 1, cards: [{ ...first, ...(resolution && { resolution }) }, second] };
+      complete({ ok: true, revision: data.revision, resolution });
+    }; });
+  });
+  const slot = show(() => data, "?project=all&status=wait", undefined, { resolve });
+  const mark = await slot.findByRole("button", { name: "Разобрано · Просмотренный чат" });
+  mark.focus();
+  await user.keyboard("{Enter}");
+  const groupButton = slot.getByRole("button", { name: "Разобрано: 1" });
+  expect(groupButton.getAttribute("aria-expanded")).toBe("false");
+  expect(slot.queryByRole("link", { name: first.title })).toBeNull();
+  expect(resolve).toHaveBeenLastCalledWith({ threadId: first.threadId, lastMovementAt: first.lastMovementAt, resolved: true });
+  expect(headings(slot)).toEqual(["Ждёт меня 1"]);
+  expect(document.activeElement).toBe(slot.getByRole("link", { name: second.title }));
+  await act(async () => finish());
+  expect(within(slot.getByRole("status")).getByText("Чат отмечен как разобранный.")).toBeTruthy();
+  await user.click(groupButton);
+  const review = within(slot.getByRole("article", { name: first.title }));
+  expect(review.getByText(/^Разобрано ·/).querySelector("time")?.getAttribute("datetime")).toBeTruthy();
+  await user.click(review.getByRole("button", { name: "Вернуть в ожидание · Просмотренный чат" }));
+  expect(slot.queryByRole("button", { name: "Разобрано: 1" })).toBeNull();
+  expect(document.activeElement).toBe(slot.getByRole("link", { name: first.title }));
+  expect(resolve).toHaveBeenLastCalledWith({ threadId: first.threadId, lastMovementAt: first.lastMovementAt, resolved: false });
+  await act(async () => finish());
+  expect(within(slot.getByRole("status")).getByText("Чат возвращён в ожидание.")).toBeTruthy();
+  expect(headings(slot)).toEqual(["Ждёт меня 2"]);
+});
+
+test.each(["conflict", "transport"])("a %s rolls back optimistic resolution and restores keyboard focus", async failure => {
+  const user = userEvent.setup();
+  const first = card("review", "Проверка");
+  const data = snapshot([first]);
+  let finish!: () => void;
+  const resolve = () => new Promise((complete, reject) => {
+    finish = failure === "conflict" ? () => complete({ ok: false, code: "chat-changed" }) : () => reject(new Error("offline"));
+  });
+  const slot = show(() => data, "?project=all&status=wait", undefined, { resolve });
+  const mark = await slot.findByRole("button", { name: "Разобрано · Проверка" });
+  await user.click(mark);
+  expect(document.activeElement).toBe(slot.getByRole("button", { name: "Разобрано: 1" }));
+  await act(async () => finish());
+  expect(slot.queryByRole("button", { name: "Разобрано: 1" })).toBeNull();
+  expect(headings(slot)).toEqual(["Ждёт меня 1"]);
+  expect(document.activeElement).toBe(slot.getByRole("button", { name: "Разобрано · Проверка" }));
+  const message = failure === "conflict" ? "В чате появилось новое, посмотрите ещё раз"
+    : "Не удалось сохранить отметку. Повторите действие.";
+  expect(within(slot.getByRole("status")).getByText(message)).toBeTruthy();
+});
+
+test("resolved takes priority over age, preserves a zero-count project chip and opens for a matching search", async () => {
+  const user = userEvent.setup();
+  const seen = Date.now() - 4 * day;
+  const slot = show(() => snapshot([
+    card("old", "Старый чат", { lastMovementAt: seen }),
+    card("reviewed", "Чат после просмотра", { lastMovementAt: seen, project: LAB, resolution: { seen, at: Date.now() } }),
+  ]), "?project=all&status=wait");
+  await slot.findByRole("button", { name: "Разобрано: 1" });
+  expect(headings(slot)).toEqual(["Ждёт меня 0"]);
+  expect(buttons(slot, "Статус").slice(0, 2)).toEqual(["Все, 2 чата", "Ждут меня, 0 чатов"]);
+  expect(buttons(slot, "Проект")).toContain("LAB · Lab project, 0 чатов");
+  expect([...slot.container.querySelectorAll(".ob-group")].map(node => node.textContent)).toEqual([
+    "Давно без движения: 1", "Разобрано: 1",
+  ]);
+  await user.click(group(slot, "Проект").getByRole("button", { name: /LAB/ }));
+  expect(buttons(slot, "Статус")[0]).toBe("Все, 1 чат");
+  expect(slot.queryByRole("link", { name: "Чат после просмотра" })).toBeNull();
+  const search = slot.getByRole("searchbox");
+  await user.type(search, "после просмотра");
+  expect(slot.getByRole("link", { name: "Чат после просмотра" })).toBeTruthy();
+  await user.clear(search);
+  expect(slot.queryByRole("link", { name: "Чат после просмотра" })).toBeNull();
 });

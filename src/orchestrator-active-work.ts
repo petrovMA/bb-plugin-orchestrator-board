@@ -3,7 +3,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { delegation, groupWork, releaseActive, row, worker, workerActive } from "./orchestrator-port.ts";
+import { delegation, groupWork, releaseActive, row, untimedStart, worker, workerActive } from "./orchestrator-port.ts";
 import type { WorkSnapshot } from "./orchestrator-port.ts";
 
 const common = "id, coordinator_thread_id, status, created_at, updated_at";
@@ -44,8 +44,16 @@ export function readOrchestratorWork(dataDir: string): Result {
     const helpers = worker.array().parse(db.prepare(`SELECT ${definitions[1].fields} FROM helpers
       WHERE status IN (?,?)`).all(...workerActive));
     const releases = row.array().parse(db.prepare(`SELECT ${common} FROM releases WHERE status IN (?,?)`).all(...releaseActive));
+    // A short-lived helper or release may already have ended when first seen.
+    const untimedStarts = untimedStart.array().parse(db.prepare(`
+      SELECT coordinator_thread_id, MAX(created_at) AS created_at FROM (
+        SELECT coordinator_thread_id, MAX(created_at) AS created_at FROM helpers GROUP BY coordinator_thread_id
+        UNION ALL
+        SELECT coordinator_thread_id, MAX(created_at) AS created_at FROM releases GROUP BY coordinator_thread_id
+      ) GROUP BY coordinator_thread_id
+    `).all());
     db.exec("COMMIT");
-    return { status: "ok", work: groupWork(delegations, helpers, releases) };
+    return { status: "ok", work: groupWork(delegations, helpers, releases, untimedStarts) };
   } catch (error) {
     const { code, errcode } = error as { code?: string; errcode?: number };
     return { status: code === "ENOENT" ? "missing" : error instanceof z.ZodError ? "incompatible"

@@ -7,8 +7,9 @@ import type { ArchiveResult, Card, Project, ProjectResult } from "../src/board-c
 type Warning = Extract<ArchiveResult, { status: "confirm" }>;
 type Modal = { card: Card; warning: Warning } | { card: Card; project: string };
 type Undo = Extract<ArchiveResult, { status: "archived" }> & { card: Card; deadline: number };
-type Operation = "archive" | "restore" | "project";
-export const operationText = { archive: "Архивируем…", restore: "Возвращаем…", project: undefined };
+type Operation = "archive" | "restore" | "project" | "resolve";
+type ResolutionChange = { lastMovementAt: number; resolution: Card["resolution"]; revision?: number };
+export const operationText = { archive: "Архивируем…", restore: "Возвращаем…", project: undefined, resolve: undefined };
 
 const projectError: Record<Extract<ProjectResult, { ok: false }>["code"], string> = {
   "not-coordinator": "Чат больше не является открытым чатом-координатором.",
@@ -23,6 +24,7 @@ export function useBoardActions(board: RefObject<HTMLElement | null>, revision: 
   const archive = experimental_useRpcMutation({ contract: rpcContract, method: "archive" });
   const restore = experimental_useRpcMutation({ contract: rpcContract, method: "undoArchive" });
   const project = experimental_useRpcMutation({ contract: rpcContract, method: "project" });
+  const resolve = experimental_useRpcMutation({ contract: rpcContract, method: "resolve" });
   const [dialog, setDialog] = useState<Modal>();
   const [warnings, setWarnings] = useState<Modal[]>([]);
   useEffect(() => {
@@ -34,9 +36,10 @@ export function useBoardActions(board: RefObject<HTMLElement | null>, revision: 
   const [notice, setNotice] = useState("");
   const [undos, setUndos] = useState<Undo[]>([]);
   const [removed, setRemoved] = useState<Undo[]>([]);
+  const [resolutions, setResolutions] = useState(new Map<string, ResolutionChange>());
   const [busy, setBusy] = useState(new Map<string, { card: Card; operation: Operation }>());
   const inFlight = useRef(new Set<string>());
-  const nextFocus = useRef<{ id: string; links?: string[] }>(null);
+  const nextFocus = useRef<{ id: string; links?: string[]; group?: "older" | "resolved"; immediate?: boolean; resolve?: boolean }>(null);
   const hidden = useMemo(() => new Set(removed.filter(entry => entry.revision > revision)
     .map(entry => entry.card.threadId)), [removed, revision]);
 
@@ -55,16 +58,23 @@ export function useBoardActions(board: RefObject<HTMLElement | null>, revision: 
   }, [undos, busy]);
   useEffect(() => setRemoved(entries => entries.some(entry => entry.revision <= revision)
     ? entries.filter(entry => entry.revision > revision) : entries), [revision, removed.length]);
+  useEffect(() => setResolutions(entries => [...entries.values()].some(entry => entry.revision !== undefined && entry.revision <= revision)
+    ? new Map([...entries].filter(([, entry]) => entry.revision === undefined || entry.revision > revision)) : entries),
+  [revision, resolutions]);
   useLayoutEffect(() => {
     const target = nextFocus.current;
-    if (!target || dialog || busy.has(target.id)) return;
+    if (!target || dialog || !target.immediate && busy.has(target.id)) return;
     nextFocus.current = null;
     const cards = [...board.current?.querySelectorAll<HTMLElement>("[data-ob-thread]") ?? []];
     const byId = (id: string) => cards.find(node => node.dataset.obThread === id);
-    const action = target.links === undefined && byId(target.id)?.querySelector<HTMLElement>(".ob-action-trigger");
+    const node = byId(target.id);
+    const action = target.links === undefined &&
+      (target.resolve && node?.querySelector<HTMLElement>("[data-ob-resolve]") ||
+        node?.querySelector<HTMLElement>(".ob-action-trigger"));
     const link = target.links?.map(id => byId(id)?.querySelector("a")).find(Boolean);
+    const group = target.group && board.current?.querySelector<HTMLElement>(`[data-ob-group="${target.group}"]`);
     const fallback = cards[0]?.querySelector("a") ?? board.current?.querySelector<HTMLInputElement>("input[type=search]");
-    (action || link || fallback)?.focus();
+    (action || link || group || fallback)?.focus();
   });
 
   function closeDialog(card: Card) {
@@ -79,7 +89,7 @@ export function useBoardActions(board: RefObject<HTMLElement | null>, revision: 
     try { await work(); }
     catch {
       setNotice(fallback);
-      nextFocus.current = { id: card.threadId };
+      nextFocus.current = { id: card.threadId, resolve: operation === "resolve" };
       closeDialog(card);
     } finally {
       inFlight.current.delete(card.threadId);
@@ -153,9 +163,44 @@ export function useBoardActions(board: RefObject<HTMLElement | null>, revision: 
     }, "Не удалось изменить проект чата.");
   }
 
+  function resolveCard(card: Card, resolved: boolean) {
+    const { threadId, lastMovementAt } = card;
+    const order = [...board.current?.querySelectorAll<HTMLElement>(".ob-wait [data-ob-thread]") ?? []]
+      .filter(node => !node.closest('[data-ob-cards="resolved"]'))
+      .map(node => node.dataset.obThread!);
+    return perform(card, "resolve", async () => {
+      const change = { lastMovementAt, resolution: resolved ? { seen: lastMovementAt, at: Date.now() } : undefined };
+      nextFocus.current = resolved
+        ? { id: threadId, links: order.slice(order.indexOf(threadId) + 1), group: "resolved", immediate: true }
+        : { id: threadId, links: [threadId], group: "older", immediate: true };
+      setResolutions(entries => new Map(entries).set(threadId, change));
+      let accepted = false;
+      try {
+        const result = await resolve.mutate({ threadId, lastMovementAt, resolved });
+        if (result.ok) {
+          accepted = true;
+          setResolutions(entries => new Map(entries).set(threadId,
+            { ...change, resolution: result.resolution ?? undefined, revision: result.revision }));
+          setNotice(resolved ? "Чат отмечен как разобранный." : "Чат возвращён в ожидание.");
+        } else {
+          nextFocus.current = { id: threadId, resolve: true, group: resolved ? "older" : "resolved" };
+          setNotice(result.code === "chat-changed" ? "В чате появилось новое, посмотрите ещё раз"
+            : "Не удалось проверить состояние чата. Повторите действие.");
+        }
+      } finally {
+        if (!accepted) setResolutions(entries => {
+          const next = new Map(entries);
+          next.delete(threadId);
+          return next;
+        });
+        void refetch().catch(() => undefined);
+      }
+    }, "Не удалось сохранить отметку. Повторите действие.");
+  }
+
   return {
     busy, notice, undos, undo, dialog, setDialog, archiveCard, saveProject,
-    hidden,
+    hidden, resolutions, resolveCard,
     chooseProject: (card: Card) => setDialog({ card, project: card.overrideUnavailable ? "auto" : card.overridePrefix ?? "auto" }),
     cancel() {
       if (!dialog || inFlight.current.has(dialog.card.threadId)) return;

@@ -87,5 +87,5 @@ export function setup() {
   }
   async function dispose() { lifecycle.abort(); for (const board of boards) board.stop(); await host.harness.dispose(); }
   return { control, threads, roles, hints, workers, board: boards[0], host, revisions, coordinator,
-    now, refresh, restart, dispose, writes, workerThreads, calls: (name: string) => host.harness.sdk.callsTo(name) };
+    now, refresh, restart, dispose, contents, writes, workerThreads, calls: (name: string) => host.harness.sdk.callsTo(name) };
 }

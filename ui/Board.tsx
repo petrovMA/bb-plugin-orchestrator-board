@@ -2,10 +2,11 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import {
   experimental_useRpcMutation, experimental_useRpcQuery, useBbNavigate, useRealtimeConnectionState,
 } from "@get-bb/plugin-sdk/app";
+import type { ReactNode } from "react";
 import type { PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../src/board-contract.ts";
 import type { Card, Column, Snapshot } from "../src/board-contract.ts";
-import { isCollapsed } from "../src/rules.ts";
+import { isCollapsed, isResolved } from "../src/rules.ts";
 import { ActionDialog, CardActions, operationText, useBoardActions } from "./BoardActions.tsx";
 import { BoardCard } from "./BoardCard.tsx";
 
@@ -48,9 +49,8 @@ function dependencyNotice(status: string) {
   }
 }
 
-function ColumnView({ column, cards, older, showEmpty, search, now, stale, actions }: {
-  column: typeof columns[number]; cards: Card[]; older?: Card[];
-  showEmpty: boolean; search: string; now: number; stale: boolean; actions: ReturnType<typeof useBoardActions>;
+function WaitingGroup({ kind, label, cards, search, renderCard }: {
+  kind: "older" | "resolved"; label: string; cards: Card[]; search: string; renderCard: (card: Card) => ReactNode;
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -59,9 +59,27 @@ function ColumnView({ column, cards, older, showEmpty, search, now, stale, actio
     if (!search) setSearchOpen(undefined);
   }, [search]);
   const expanded = search ? (searchOpen?.search === search ? searchOpen.open : true) : open;
+  if (!cards.length) return null;
+  return <>
+    <button type="button" className="ob-group" data-ob-group={kind} aria-expanded={expanded} aria-controls={id}
+      onClick={() => search ? setSearchOpen({ search, open: !expanded }) : setOpen(!expanded)}>
+      {label}: {cards.length}
+    </button>
+    <div id={id} className="ob-old" data-ob-cards={kind} hidden={!expanded}>
+      {expanded && cards.map(renderCard)}
+    </div>
+  </>;
+}
+
+function ColumnView({ column, cards, older, resolved, showEmpty, search, now, stale, actions }: {
+  column: typeof columns[number]; cards: Card[]; older?: Card[]; resolved?: Card[];
+  showEmpty: boolean; search: string; now: number; stale: boolean; actions: ReturnType<typeof useBoardActions>;
+}) {
+  const id = useId();
   const renderCard = (card: Card) => {
     const busy = actions.busy.get(card.threadId);
     return <BoardCard key={card.threadId} card={card} now={now} stale={stale}
+      resolutionBusy={!!busy} onResolve={resolved => void actions.resolveCard(card, resolved)}
       actionStatus={busy && operationText[busy.operation]} actions={<CardActions card={card} actions={actions} />} />;
   };
   return (
@@ -70,18 +88,9 @@ function ColumnView({ column, cards, older, showEmpty, search, now, stale, actio
       <p id={`${id}-hint`} className="ob-hint">{column.hint}</p>
       <div className="ob-column-scroll">
         {cards.map(renderCard)}
-        {showEmpty && !cards.length && !older?.length && <p className="ob-empty">Пусто</p>}
-        {!!older?.length && (
-          <>
-            <button type="button" className="ob-group" aria-expanded={expanded} aria-controls={`${id}-old`}
-              onClick={() => search ? setSearchOpen({ search, open: !expanded }) : setOpen(!expanded)}>
-              Давно без движения: {older.length}
-            </button>
-            <div id={`${id}-old`} className="ob-old" hidden={!expanded}>
-              {expanded && older.map(renderCard)}
-            </div>
-          </>
-        )}
+        {showEmpty && !cards.length && !older?.length && !resolved?.length && <p className="ob-empty">Пусто</p>}
+        {older && <WaitingGroup kind="older" label="Давно без движения" cards={older} search={search} renderCard={renderCard} />}
+        {resolved && <WaitingGroup kind="resolved" label="Разобрано" cards={resolved} search={search} renderCard={renderCard} />}
       </div>
     </section>
   );
@@ -137,10 +146,15 @@ export function Board({ experimental_search }: PluginNavPanelProps) {
   const connection = useRealtimeConnectionState();
   const board = useRef<HTMLElement>(null);
   const actions = useBoardActions(board, query.data?.revision ?? 0, query.refetch);
-  const { hidden } = actions;
+  const { hidden, resolutions } = actions;
   const data = useMemo(() => query.data && { ...query.data,
-    cards: query.data.cards.filter(card => !hidden.has(card.threadId)),
-  }, [query.data, hidden]);
+    cards: query.data.cards.filter(card => !hidden.has(card.threadId)).map(card => {
+      const change = resolutions.get(card.threadId);
+      return change?.lastMovementAt === card.lastMovementAt &&
+        (change.revision === undefined || change.revision > query.data!.revision)
+        ? { ...card, resolution: change.resolution } : card;
+    }),
+  }, [query.data, hidden, resolutions]);
   const { project: selected, status, select } = useFilters(data, experimental_search);
   const allStatuses = useRef<HTMLButtonElement>(null);
   const [search, setSearch] = useState("");
@@ -161,7 +175,7 @@ export function Board({ experimental_search }: PluginNavPanelProps) {
   }
 
   const term = search.trim().toLocaleLowerCase("ru");
-  const { chips, statusCounts, projectTotal, groups, older, resultCount } = useMemo(() => {
+  const { chips, statusCounts, projectTotal, groups, older, resolved, resultCount } = useMemo(() => {
     const projects = new Map<string, { key: string; label: string; name: string; count: number; open: number }>();
     for (const project of data?.projects ?? []) projects.set(project.key,
       { key: project.key, label: project.prefix ?? project.name, name: project.name, count: 0, open: 0 });
@@ -169,11 +183,12 @@ export function Board({ experimental_search }: PluginNavPanelProps) {
     let projectTotal = 0;
     const groups: Record<Column, Card[]> = { wait: [], work: [], pause: [] };
     const older: Card[] = [];
+    const resolved: Card[] = [];
     let resultCount = 0;
     for (const card of data?.cards ?? []) {
+      const reviewed = isResolved(card);
       const collapsed = !!data && isCollapsed(card, now, data.staleDays);
-      // «Все» считает и старую группу, «Ждут меня» — нет, как заголовок колонки и бейдж.
-      const counted = status === all || status === card.column && !collapsed;
+      const counted = status === all || status === card.column && !reviewed && !collapsed;
       const project = projects.get(card.project.key);
       if (project) project.open++;
       if (counted) {
@@ -183,17 +198,18 @@ export function Board({ experimental_search }: PluginNavPanelProps) {
       const inProject = selected === all || selected === card.project.key;
       if (inProject) {
         statusCounts.all++;
-        if (!collapsed) statusCounts[card.column]++;
+        if (!reviewed && !collapsed) statusCounts[card.column]++;
       }
       if (!inProject || status !== all && status !== card.column || !card.title.toLocaleLowerCase("ru").includes(term)) continue;
       resultCount++;
-      if (collapsed) older.push(card);
+      if (reviewed) resolved.push(card);
+      else if (collapsed) older.push(card);
       else groups[card.column].push(card);
     }
     // Состав и порядок чипов не зависят от статуса, чтобы ряд не прыгал.
     const chips = [...projects.values()].filter(project => project.open || project.key === selected)
       .sort((a, b) => b.open - a.open || a.label.localeCompare(b.label, "ru"));
-    return { chips, statusCounts, projectTotal, groups, older, resultCount };
+    return { chips, statusCounts, projectTotal, groups, older, resolved, resultCount };
   }, [data, selected, status, term, now]);
 
   const loading = !query.error && (!data || data.updatedAt === null);
@@ -242,7 +258,7 @@ export function Board({ experimental_search }: PluginNavPanelProps) {
                 return (
                   <button type="button" className={`ob-segment ob-${item.id}`} key={item.id} aria-pressed={status === item.id}
                     ref={item.id === all ? allStatuses : undefined} aria-label={`${item.filter}, ${chats(count)}`}
-                    title={item.id === all ? "Все открытые чаты, включая «Давно без движения»" : undefined}
+                    title={item.id === all ? "Все открытые чаты, включая «Давно без движения» и «Разобрано»" : undefined}
                     onClick={() => select({ status: item.id })}>
                     {item.id !== all && <span className="ob-dot" aria-hidden="true" />}
                     {item.filter} <span className="ob-number">{count ?? "—"}</span>
@@ -293,7 +309,8 @@ export function Board({ experimental_search }: PluginNavPanelProps) {
             {columns.filter(column => status === all || column.id === status).map(column => (
               <ColumnView key={column.id} column={column} cards={groups[column.id]} now={now}
                 stale={!!query.error || connection !== "connected"} showEmpty={complete && resultCount > 0} older={column.id === "wait" ? older : undefined}
-                search={older.length === resultCount ? term : ""} actions={actions} />
+                resolved={column.id === "wait" ? resolved : undefined}
+                search={older.length + resolved.length === resultCount ? term : ""} actions={actions} />
             ))}
           </div>
         )}

@@ -5,6 +5,8 @@ export const column = z.enum(["wait", "work", "pause"]);
 export const prefix = z.string().regex(/^[A-Z][A-Z0-9]*$/i).max(64);
 const threadId = z.string().regex(/^[a-z0-9][a-z0-9_-]*$/i).max(128);
 const token = z.uuid();
+const movementTime = z.number().int().nonnegative();
+export const resolution = z.object({ seen: movementTime, at: movementTime });
 export const projectInput = z.object({
   threadId,
   project: z.union([z.literal("auto"), prefix]),
@@ -17,6 +19,7 @@ export const card = z.object({
   preview: z.string().max(4096).nullable(), overrideUnavailable: z.boolean(),
   previewStatus: z.enum(["loading", "unavailable", "empty"]).optional(),
   overridePrefix: z.string().optional(),
+  resolution: resolution.optional(),
 });
 const source = z.object({ status: z.string(), lastSuccessAt: z.number().nullable() });
 export const sources = z.object({
@@ -27,6 +30,7 @@ export const snapshot = z.object({
   revision: z.number(), updatedAt: z.number().nullable(), lastCompleteAt: z.number().nullable(),
   complete: z.boolean(), stale: z.boolean(), sources, unclassifiedCount: z.number(),
   waitVisibleCount: z.number(), waitCollapsedCount: z.number(), cards: z.array(card),
+  waitResolvedCount: z.number().default(0),
   projects: z.array(project), staleDays: z.number(),
 });
 export type Snapshot = z.infer<typeof snapshot>;
@@ -58,6 +62,13 @@ export type ArchiveInput = z.infer<typeof archiveInput>;
 export type ArchiveResult = z.infer<typeof archiveResult>;
 export type UndoInput = z.infer<typeof undoInput>;
 export type UndoResult = z.infer<typeof undoResult>;
+const resolveInput = z.object({ threadId, lastMovementAt: movementTime, resolved: z.boolean() }).strict();
+const resolveResult = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), revision: z.number(), resolution: resolution.nullable() }),
+  z.object({ ok: z.literal(false), code: z.enum(["chat-changed", "unavailable", "stopped"]) }),
+]);
+export type ResolveInput = z.infer<typeof resolveInput>;
+export type ResolveResult = z.infer<typeof resolveResult>;
 export const badge = z.object({ count: z.number().int().nonnegative().nullable(), stale: z.boolean() });
 const empty = z.object({}).strict();
 export const rpcContract = defineRpcContract({
@@ -67,4 +78,5 @@ export const rpcContract = defineRpcContract({
   project: { input: projectInput, output: projectResult },
   archive: { input: archiveInput, output: archiveResult },
   undoArchive: { input: undoInput, output: undoResult },
+  resolve: { input: resolveInput, output: resolveResult },
 });

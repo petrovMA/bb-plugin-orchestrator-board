@@ -22,6 +22,11 @@ test("SDK registers snapshot, settings, CLI and revision-only signals; shutdown 
   assert.throws(() => harness.experimental_watchRpc("badge", { input: {} }), /no watch producer/);
   assert.deepEqual(await harness.callRpc("badge", {}), { count: null, stale: true });
   await assert.rejects(harness.callRpc("project", { threadId: "../other", project: "DEMO" }));
+  const resolution = { threadId: "thr_demo", lastMovementAt: 1, resolved: true };
+  await assert.rejects(harness.callRpc("resolve", { ...resolution, lastMovementAt: -1 }));
+  await assert.rejects(harness.callRpc("resolve", { ...resolution, extra: true }));
+  await assert.rejects(harness.callRpc("resolve", { threadId: resolution.threadId, resolved: true }));
+  assert.deepEqual(await harness.callRpc("resolve", resolution), { ok: false, code: "chat-changed" });
   assert.equal((await harness.runCli(["list", "--column", "unknown"])).exitCode, 1);
   await harness.setSettings({ staleDays: 2 });
   await setImmediate();

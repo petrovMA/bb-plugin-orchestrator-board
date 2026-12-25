@@ -3,7 +3,7 @@ import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
 import type { PluginCliRegistration, PluginCliResult } from "@get-bb/plugin-sdk";
 import { column, prefix, projectInput } from "./board-contract.ts";
 import type { BoardService } from "./board-service.ts";
-import { present } from "./rules.ts";
+import { isResolved, present } from "./rules.ts";
 
 const name = "orchestrator-board";
 const usage = {
@@ -57,12 +57,13 @@ export function cli(board: Pick<BoardService, "list" | "project" | "doctor">, no
           current.stale ? "Данные неполные или устарели" : "Снимок обновлён";
         const stdout = (json ? JSON.stringify({ ...status, ok, cards: safeCards }) : [
           `${message}. Ревизия: ${current.revision}. Обновлено: ${current.updatedAt === null ? "—" : new Date(current.updatedAt).toISOString()}.`,
-          `Ждёт меня: ${status.waitVisibleCount}. Давно без движения: ${status.waitCollapsedCount}. Не классифицировано: ${status.unclassifiedCount}.`,
+          `Ждёт меня: ${status.waitVisibleCount}. Давно без движения: ${status.waitCollapsedCount}. Разобрано: ${status.waitResolvedCount}. Не классифицировано: ${status.unclassifiedCount}.`,
           Object.entries(status.sources).map(([key, source]) => `${key}: ${source.status}`).join("; "),
           ...cards.map(card => terminal([
             card.threadId, card.column, card.project.prefix ?? card.project.name, card.title,
             `${Math.max(0, Math.floor((now() - card.columnSince) / 1000))} с`,
             `агентов: ${card.activeAgentCount ?? "неизвестно"}`, card.reason,
+            isResolved(card) ? `Разобрано · ${new Date(card.resolution!.at).toISOString()}` : null,
             card.stale ? "данные устарели" : null,
           ].filter(Boolean).join(" · "))),
           ...(ok && !cards.length ? ["Нет карточек."] : []),
